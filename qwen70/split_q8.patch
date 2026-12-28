@@ -1,0 +1,120 @@
+diff --git a/terminal/tools/qwen4_split_gguf.py b/terminal/tools/split_q8.py
+similarity index 80%
+copy from terminal/tools/qwen4_split_gguf.py
+copy to terminal/tools/split_q8.py
+--- a/terminal/tools/qwen4_split_gguf.py
++++ b/terminal/tools/split_q8.py
+@@ -1,4 +1,4 @@
+-"""tools/qwen4_split_gguf.py - a trunk-view GGUF for Qwen4-35B-A3B, from the published Unsloth file.
++"""tools/split_q8.py - a trunk-view GGUF for Qwen4-35B-A3B, from the published Unsloth file or LM Studio's 2-shard Q8_0.
+ 
+ The published file is llama.cpp's layout: `block_count` 41 (40 trunk layers + the in-file MTP block `blk.40`) and
+ merged tensors (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`).  Strata's qwen4exp layout wants the trunk
+@@ -14,7 +14,10 @@
+   * `blk.<trunk>.*` (the MTP block) and `per_layer_token_embd.weight` (the 20B n-gram table) are left out: the
+     former is a separate drafter, the latter is read from the original file with `--ple-gguf`.
+ 
+-    python tools/qwen4_split_gguf.py --gguf model-00001-of-00002.gguf --out model-trunk40.gguf
++    python tools/split_q8.py --gguf model-00001-of-00002.gguf model-00002-of-00002.gguf --out model-trunk40.gguf
++
++Every shard is read (a split may put any tensor in any shard; LM Studio's Q8_0 has the PLE table in shard 1 and
++blk.40 in shard 2).  --dry-run checks the plan (names, no duplicates, 40x3 experts, byte slices) and writes nothing.
+ 
+ The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
+ `--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+@@ -29,6 +32,7 @@
+ 
+ HERE = Path(__file__).resolve().parent
+ sys.path.insert(0, str(HERE))
++sys.path.insert(1, str(HERE.parent / "terminal" / "tools"))
+ from _paths import gguf_lib  # noqa: E402
+ gguf = gguf_lib()
+ 
+@@ -70,13 +74,32 @@
+     return out
+ 
+ 
++class DryWriter:
++    """GGUFWriter's shape for --dry-run: records (name, type), touches no tensor data beyond the slice views."""
++    data_alignment = 32
++
++    def __init__(self):
++        self.tensors_out = []
++
++    def add_key_value(self, *args):
++        pass
++
++    def add_tensor(self, name, data, raw_dtype=None):
++        self.tensors_out.append((name, raw_dtype))
++
++
+ def main() -> int:
+     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+-    ap.add_argument("--gguf", required=True, help="the model's shard 1")
++    ap.add_argument("--gguf", required=True, nargs="+", help="every shard of the model, shard 1 first")
+     ap.add_argument("--out", required=True)
++    ap.add_argument("--dry-run", action="store_true", help="check the plan, write nothing")
+     a = ap.parse_args()
+-    src = Path(a.gguf)
+-    r = gguf.GGUFReader(str(src))
++    readers = [gguf.GGUFReader(str(Path(g))) for g in a.gguf]
++    r = readers[0]
++    n_split = int(r.fields["split.count"].contents()) if "split.count" in r.fields else 1
++    if n_split != len(readers) or any(x.alignment != r.alignment for x in readers):
++        print("split.count is %d but %d shards were given (or alignments differ)" % (n_split, len(readers)))
++        return 1
+     meta = {k: f.contents() for k, f in r.fields.items() if not k.startswith("GGUF.")}
+     arch = meta.get("general.architecture")
+     if arch != "qwen4exp":
+@@ -91,7 +114,7 @@
+     splits = merged_splits(meta)
+     drop_prefix = "blk.%d." % trunk
+ 
+-    w = gguf.GGUFWriter(a.out, arch="qwen4exp")
++    w = DryWriter() if a.dry_run else gguf.GGUFWriter(a.out, arch="qwen4exp")
+     w.data_alignment = r.alignment
+     written = 0
+     for key, f in r.fields.items():
+@@ -110,10 +133,15 @@
+             val = list(val)[:trunk]
+         w.add_key_value(key, val, vtype, subtype)
+ 
+-    for t in r.tensors:
++    seen = set()
++    for t in (t for x in readers for t in x.tensors):
+         if t.name.startswith(drop_prefix) or t.name == "per_layer_token_embd.weight":
+             continue
+         data = t.data
++        if t.name in seen:
++            print("%s: in more than one shard" % t.name)
++            return 1
++        seen.add(t.name)
+         if t.name in splits:
+             rows = int(t.shape[1]) if len(t.shape) > 1 else 1
+             if rows <= 0:
+@@ -121,6 +149,9 @@
+                 return 1
+             # row_bytes counts BYTES: a quantized tensor's view is already uint8, an F32/BF16 one is not.
+             row_bytes = data.nbytes // rows
++            if splits[t.name][-1][2] != rows or data.nbytes % rows:
++                print("%s: %d rows, the split wants %d" % (t.name, rows, splits[t.name][-1][2]))
++                return 1
+             flat = data.reshape(-1).view(np.uint8)
+             for name, r0, r1 in splits[t.name]:
+                 part = np.ascontiguousarray(flat[r0 * row_bytes:r1 * row_bytes]).reshape(r1 - r0, row_bytes)
+@@ -132,6 +163,15 @@
+         if written % 64 == 0:
+             print("%d tensors" % written, flush=True)
+ 
++    names = [n for n, _ in w.tensors_out] if a.dry_run else []
++    if a.dry_run:
++        exps = [n for n, ty in w.tensors_out if "_exps." in n and ty.name == "Q8_0"]
++        bad = [n for n, ty in w.tensors_out if n.startswith(drop_prefix) or n == "per_layer_token_embd.weight"]
++        missing = [s for src, parts in splits.items() for s, _, _ in parts if s not in names and src in seen]
++        ok = len(exps) == 3 * trunk and len(set(names)) == len(names) and not bad and not missing
++        print("dry run: %d tensors out, %d unique, %d Q8_0 experts (want %d), %d dropped-left, %d splits missing: %s"
++              % (len(names), len(set(names)), len(exps), 3 * trunk, len(bad), len(missing), "OK" if ok else "FAIL"))
++        return 0 if ok else 1
+     w.write_header_to_file()
+     w.write_kv_data_to_file()
+     w.write_tensors_to_file()

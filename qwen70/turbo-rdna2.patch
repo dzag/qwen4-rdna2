@@ -1,0 +1,599 @@
+diff --git a/engine/include/strata/core/dflash2.hpp b/engine/include/strata/core/dflash2.hpp
+index 3c89a4e..ab92fad 100644
+--- a/engine/include/strata/core/dflash2.hpp
++++ b/engine/include/strata/core/dflash2.hpp
+@@ -53,6 +53,20 @@ public:
+     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
+     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
+     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
++    /// STRATA_DF2_PREFIX=N (HIP only, with STRATA_DF2_HEAD=native): the draft head reads only the target head's first N rows in place (token ids 0..N-1,
++    /// no gather, no copy, no id map).  0: unset, not native, or not a plain positive decimal.  bind() keeps the whole head when the mode does not fit
++    /// (not Q8_0, a split / host / other-card head, N not below the vocabulary or not a multiple of 256).  The target's logits and verify are untouched.
++    static int64_t head_prefix_requested() {
++        if (!head_native()) return 0;
++        const char* e = std::getenv("STRATA_DF2_PREFIX");
++        if (e == nullptr || e[0] == '\0') return 0;
++        int64_t v = 0;
++        for (const char* c = e; *c; ++c) {
++            if (*c < '0' || *c > '9' || v > ((int64_t) 1 << 40)) return 0;
++            v = v * 10 + (*c - '0');
++        }
++        return v;
++    }
+     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
+     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
+     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
+diff --git a/engine/include/strata/program/reject_usage.hpp b/engine/include/strata/program/reject_usage.hpp
+new file mode 100644
+index 0000000..11154a1
+--- /dev/null
++++ b/engine/include/strata/program/reject_usage.hpp
+@@ -0,0 +1,71 @@
++#pragma once
++// STRATA_REJECT_WEIGHT=W (opt-in, research; serve's serial verify loop with DFlash2 only): the adaptive tier's usage
++// counts weigh a verify window's rejected rows by W instead of 1.  Every routed row is counted in full while the window
++// runs (the pool's own += 1, so this window's plan, evictions and routing are unchanged); once the window's acceptance
++// is final, and before any usage snapshot, each rejected row's routed (layer, expert) count is lowered by 1 - W.
++// Unset, unparsable, outside 0..1 or 1: off, the counts are byte-identical to before.
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <vector>
++
++namespace strata::program {
++
++/// W from the variable's text: in [0, 1) turns it on; anything else (null, empty, garbage, NaN, < 0, >= 1) is 1 = off.
++inline float reject_weight_parse(const char* v) {
++    if (v == nullptr || v[0] == '\0') return 1.0f;
++    char* end = nullptr;
++    const double w = std::strtod(v, &end);
++    if (end == v || !std::isfinite(w) || w < 0.0 || w >= 1.0) return 1.0f;
++    return (float) w;
++}
++
++/// One verify window's routed ids, per pool call (one call per MoE layer), recorded as dispatched.
++struct RejectLog {
++    struct Call {
++        int64_t layer, n_tok, k;
++        size_t off;   // into ids
++    };
++    std::vector<Call> calls;
++    std::vector<int32_t> ids;
++    bool armed = false;
++    void arm() {
++        calls.clear();
++        ids.clear();
++        armed = true;
++    }
++    void add(int64_t layer, const int32_t* routed, int64_t n_tok, int64_t k) {
++        if (!armed || routed == nullptr || n_tok <= 0 || k <= 0) return;
++        calls.push_back({layer, n_tok, k, ids.size()});
++        ids.insert(ids.end(), routed, routed + n_tok * k);
++    }
++};
++
++/// Lowers `usage` (n_expert counts per layer) by 1 - w for every routed entry of the rows first_rej..T-1 of each recorded
++/// call that covered exactly the window's T rows.  The same id test as the pool's own count; never below 0.  Returns the
++/// entries adjusted; `skipped` counts the calls left alone (another row count, a layer outside the table).
++inline int64_t reject_discount(std::vector<float>& usage, int64_t n_expert, const RejectLog& log, int64_t T,
++                               int64_t first_rej, float w, int64_t* skipped = nullptr) {
++    if (!(w >= 0.0f && w < 1.0f) || n_expert <= 0 || usage.empty() || first_rej < 0 || first_rej >= T) return 0;
++    const float dec = 1.0f - w;
++    int64_t n = 0;
++    for (const RejectLog::Call& c : log.calls) {
++        if (c.n_tok != T || c.layer < 0 || (size_t) ((c.layer + 1) * n_expert) > usage.size() ||
++            c.off + (size_t) (c.n_tok * c.k) > log.ids.size()) {
++            if (skipped != nullptr) ++*skipped;
++            continue;
++        }
++        float* u = usage.data() + (size_t) (c.layer * n_expert);
++        const int32_t* r = log.ids.data() + c.off;
++        for (int64_t row = first_rej; row < T; ++row)
++            for (int64_t j = 0; j < c.k; ++j) {
++                const int32_t e = r[row * c.k + j];
++                if (e < 0 || e >= n_expert) continue;
++                u[e] = u[e] > dec ? u[e] - dec : 0.0f;
++                ++n;
++            }
++    }
++    return n;
++}
++
++}  // namespace strata::program
+diff --git a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+index 56f1a97..d9f867a 100644
+--- a/engine/src/core/dflash2.cpp
++++ b/engine/src/core/dflash2.cpp
+@@ -560,7 +560,37 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
+         hw = dhead_;
+         head_rows = (int64_t) vocab.size();
+     }
++    // STRATA_DF2_PREFIX=N with STRATA_DF2_HEAD=native (HIP): the draft head is the target head's own first N rows, read in place.  A Q8_0 head is plain
++    // row-major blocks (row r at r * row_bytes), so rows 0..N-1 are the leading N * row_bytes bytes of the target's buffer: the same pointer, a shorter
++    // row count, no id map (the top-k's ids are the row numbers, the target's own token ids).  Nothing is allocated or copied for the head; the target
++    // keeps its whole head, logits and verify.  Any other layout keeps the whole head (a note on stderr).
++    int64_t prefix_rows = 0;
++    if (const int64_t want = head_prefix_requested(); want > 0) {
++        const char* why = nullptr;
++#if defined(STRATA_USE_HIP)
++        if (!head_native) why = "the head is on another card";
++        else if (!vocab.empty() || dhead_shared_ || dhead_ != nullptr || hw != head->weights()) why = "the draft head is not the target's own head";
++        else if (head->type() != 8) why = "the head is not Q8_0";
++        else if (head->is_split()) why = "the head is split across cards";
++        else if (head->on_host()) why = "the head is in host memory";
++        else if (head->device() != device_) why = "the head is on another card";
++        else if (want >= head_rows) why = "the prefix is not below the vocabulary size";
++        else if (want % 256 != 0) why = "the prefix is not a multiple of 256";
++        else if ((uint64_t) want * (uint64_t) row_bytes > head->weight_bytes()) why = "the prefix is past the head's bytes";
++#else
++        why = "the prefix is for HIP builds only";
++#endif
++        if (why == nullptr) {
++            head_rows = want;
++            prefix_rows = want;
++        } else {
++            std::fprintf(stderr, "strata dflash2: STRATA_DF2_PREFIX=%lld ignored (%s): the whole head\n", (long long) want, why);
++        }
++    }
+     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
++    if (prefix_rows > 0)
++        std::fprintf(stderr, "strata dflash2: native head prefix: token ids 0..%lld (%lld of %lld rows, in place, no copy)\n", (long long) (prefix_rows - 1),
++                     (long long) prefix_rows, (long long) vocab_);
+     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+                  (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 253fb83..b57c460 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -5302,6 +5302,13 @@ void Verifier::pcie_balance_window(int64_t steps, int G) {
+         M.sample(bal_nc_[i], bal_np_[i], bal_p_[i], (double) (tw - ta) * 1e-6);
+     }
+     M.solve();
++    if (M.ngpu >= 1000) {
++        static const bool logged = [](int gpu, int cpu) {
++            std::fprintf(stderr, "strata: PCIe balance active: %d GPU and %d CPU samples\n", gpu, cpu);
++            return true;
++        }(M.ngpu, M.ncpu);
++        (void) logged;
++    }
+ }
+ 
+ void Verifier::set_plan_slot(int grp) {
+diff --git a/engine/src/kernels/cuda/iq_kernels.cu b/engine/src/kernels/cuda/iq_kernels.cu
+index 1c733bb..34d2651 100644
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -3390,6 +3390,205 @@ static int q6k_rdna2_mode() {
+ }
+ #endif
+ 
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++// RDNA2 (gfx1030, Wave32) Q8_0/Q8_0 2048x512 routed experts (STRATA_Q8_RDNA2=1, off by default): zero-repack fused
++// gate/up + SwiGLU + q8_1 (entries up to 4 at a time, activations staged in LDS, each weight word decoded once) and a
++// down pass with 2 rows per wave (16-lane half-waves).  Bitwise the default mode-0 path (native_gu_kernel<8> +
++// swiglu_q8_1_entries_kernel + native_down_kernel<8>): Split<8> load/apply is vec_dot_q8_0_q8_1's expression (the
++// KQ_SPLIT parity), each lane sums the same calls k in the same order from 0.0f, the gate/up butterfly is warp_sum,
++// and the down half-wave adds lane t's and lane t + 16's partials (the xor-16 step, commutative) before xor 8..1.
++// Group tails (1..3 entries left) take the NC = n instance, so no entry outside [e0, e1) is read or written.
++template<int NC, int XB>
++__device__ __forceinline__ void q8_rdna2_step(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ sx,
++                                              int k, float (&s)[NC]) {
++    const int kbx = k >> 2, iqs = 2 * (k & 3);   // Fmt<8>: ipb 4, step 2
++    const auto w = Split<8>::load(row, kbx, iqs);
++#pragma unroll
++    for (int c = 0; c < NC; ++c)
++        s[c] += Split<8>::apply(w, sx + c * XB + kbx, iqs);
++}
++
++template<int NC>
++__device__ __forceinline__ void q8_rdna2_gu_row(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ sx,
++                                                int lane, float (&s)[NC]) {
++#pragma unroll 2
++    for (int j = 0; j < 8; ++j)   // 2048 / 32 blocks x 4 calls = 256 calls: lane, lane + 32, ... (row_dot's order)
++        q8_rdna2_step<NC, 64>(row, sx, lane + 32 * j, s);
++#pragma unroll
++    for (int c = 0; c < NC; ++c)
++        s[c] = warp_sum(s[c]);
++}
++
++template<int NC>
++__device__ __forceinline__ void q8_rdna2_down_row(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ sh,
++                                                  int t, float (&s)[NC]) {
++    // 512 / 32 blocks x 4 calls = 64 calls: the full-warp lane L sums k = L, L + 32; here t holds lanes t and t + 16
++    float hi[NC];
++#pragma unroll
++    for (int c = 0; c < NC; ++c) { s[c] = 0.0f; hi[c] = 0.0f; }
++    q8_rdna2_step<NC, 16>(row, sh, t, s);
++    q8_rdna2_step<NC, 16>(row, sh, t + 16, hi);
++    q8_rdna2_step<NC, 16>(row, sh, t + 32, s);
++    q8_rdna2_step<NC, 16>(row, sh, t + 48, hi);
++#pragma unroll
++    for (int c = 0; c < NC; ++c) {
++        float v = s[c] + hi[c];
++#pragma unroll
++        for (int o = 8; o > 0; o >>= 1)
++            v += __shfl_xor_sync(0xffffffffu, v, o, 16);
++        s[c] = v;
++    }
++}
++
++template<int NC>
++__device__ __forceinline__ void q8_rdna2_gu_tile(const uint8_t* __restrict__ blob, const block_q8_1* __restrict__ xq,
++                                                 const int32_t* __restrict__ ent_tok, int e, NativeExpertLayout L,
++                                                 block_q8_1* __restrict__ hq, uint32_t* __restrict__ sx_u32,
++                                                 float (&G)[4][32], float (&U)[4][32]) {
++    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
++    const block_q8_1* sx = nullptr;
++    if constexpr (NC == 1) {
++        sx = xq + (size_t) ent_tok[e] * 64;
++    } else {
++        constexpr int W_PER_ENTRY = 64 * (sizeof(block_q8_1) / sizeof(uint32_t));
++        for (int idx = tid; idx < NC * W_PER_ENTRY; idx += 256) {
++            const int c = idx / W_PER_ENTRY;
++            const int w = idx - c * W_PER_ENTRY;
++            const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + c] * 64);
++            sx_u32[idx] = src[w];
++        }
++        __syncthreads();
++        sx = reinterpret_cast<const block_q8_1*>(sx_u32);
++    }
++    const int rbase = 32 * (int) blockIdx.x + warp;
++#pragma unroll 1
++    for (int p = 0; p < 4; ++p) {
++        const int r = rbase + 8 * p;
++        const int rc = warp + 8 * p;
++        {
++            float gv[NC];
++#pragma unroll
++            for (int c = 0; c < NC; ++c) gv[c] = 0.0f;
++            q8_rdna2_gu_row<NC>(blob + (size_t) r * L.gu_row, sx, lane, gv);
++            if (lane == 0) {
++#pragma unroll
++                for (int c = 0; c < NC; ++c) G[c][rc] = gv[c];
++            }
++        }
++        {
++            float uv[NC];
++#pragma unroll
++            for (int c = 0; c < NC; ++c) uv[c] = 0.0f;
++            q8_rdna2_gu_row<NC>(blob + L.up_off + (size_t) r * L.gu_row, sx, lane, uv);
++            if (lane == 0) {
++#pragma unroll
++                for (int c = 0; c < NC; ++c) U[c][rc] = uv[c];
++            }
++        }
++    }
++    __syncthreads();
++    if (warp < NC) {
++#pragma clang fp contract(off)
++        const float gg = G[warp][lane];
++        const float h = (gg / (1.0f + __expf(-gg))) * U[warp][lane];   // swiglu_q8_1_entries_kernel's HIP expression
++        q8_1_store(h, hq, (long long) (e + warp) * 512 + (long long) blockIdx.x * 32 + lane);
++    }
++    __syncthreads();
++}
++
++__global__ void __launch_bounds__(256) q8_rdna2_gu_hq_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                             const int32_t* __restrict__ grp_start,
++                                                             const int32_t* __restrict__ n_groups,
++                                                             const int32_t* __restrict__ ent_tok,
++                                                             const block_q8_1* __restrict__ xq, NativeExpertLayout L,
++                                                             block_q8_1* __restrict__ hq) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    __shared__ __align__(16) uint32_t sx_u32[4 * 64 * (sizeof(block_q8_1) / sizeof(uint32_t))];
++    __shared__ float G[4][32];
++    __shared__ float U[4][32];
++    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        if (e0 >= e1) continue;
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        for (int e = e0; e < e1; e += 4) {
++            const int n = min(4, e1 - e);
++            switch (n) {
++                case 1: q8_rdna2_gu_tile<1>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
++                case 2: q8_rdna2_gu_tile<2>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
++                case 3: q8_rdna2_gu_tile<3>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
++                default: q8_rdna2_gu_tile<4>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
++            }
++        }
++    }
++}
++
++template<int NC>
++__device__ __forceinline__ void q8_rdna2_down_tile(const uint8_t* __restrict__ blob, const block_q8_1* __restrict__ hq,
++                                                   const int32_t* __restrict__ ent_dst, int e, NativeExpertLayout L,
++                                                   float* __restrict__ out, uint32_t* __restrict__ sh_u32) {
++    const int tid = threadIdx.x, t = tid & 15;
++    const block_q8_1* sh = nullptr;
++    if constexpr (NC == 1) {
++        sh = hq + (size_t) e * 16;
++    } else {
++        constexpr int W_PER_ENTRY = 16 * (sizeof(block_q8_1) / sizeof(uint32_t));
++        const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
++        for (int idx = tid; idx < NC * W_PER_ENTRY; idx += 256) sh_u32[idx] = src[idx];
++        __syncthreads();
++        sh = reinterpret_cast<const block_q8_1*>(sh_u32);
++    }
++    const int r = 16 * (int) blockIdx.x + (tid >> 4);   // grid.x 128: r < 2048
++    float s[NC];
++    q8_rdna2_down_row<NC>(blob + L.down_off + (size_t) r * L.d_row, sh, t, s);
++#pragma unroll
++    for (int c = 0; c < NC; ++c)
++        if (t == c) out[(size_t) ent_dst[e + c] * 2048 + r] = s[c];
++    if constexpr (NC != 1) __syncthreads();
++}
++
++__global__ void __launch_bounds__(256) q8_rdna2_down_kernel(const unsigned long long* __restrict__ grp_ptr,
++                                                            const int32_t* __restrict__ grp_start,
++                                                            const int32_t* __restrict__ n_groups,
++                                                            const int32_t* __restrict__ ent_dst,
++                                                            const block_q8_1* __restrict__ hq, NativeExpertLayout L,
++                                                            float* __restrict__ out) {
++    const int ng = *n_groups;
++    if ((int) blockIdx.y >= ng) return;
++    __shared__ __align__(16) uint32_t sh_u32[4 * 16 * (sizeof(block_q8_1) / sizeof(uint32_t))];
++    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
++        const int e0 = grp_start[g], e1 = grp_start[g + 1];
++        if (e0 >= e1) continue;
++        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
++        for (int e = e0; e < e1; e += 4) {
++            const int n = min(4, e1 - e);
++            switch (n) {
++                case 1: q8_rdna2_down_tile<1>(blob, hq, ent_dst, e, L, out, sh_u32); break;
++                case 2: q8_rdna2_down_tile<2>(blob, hq, ent_dst, e, L, out, sh_u32); break;
++                case 3: q8_rdna2_down_tile<3>(blob, hq, ent_dst, e, L, out, sh_u32); break;
++                default: q8_rdna2_down_tile<4>(blob, hq, ent_dst, e, L, out, sh_u32); break;
++            }
++        }
++    }
++}
++
++// STRATA_Q8_RDNA2=1 and a Wave32 gfx1030 device; anything else (unset, 0, another card) keeps the default path
++static bool q8_rdna2_on() {
++    static const bool env = [] { const char* v = std::getenv("STRATA_Q8_RDNA2"); return v != nullptr && v[0] == '1'; }();
++    if (!env) return false;
++    static int ok[64] = {};
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
++    if (ok[dev] == 0) {
++        cudaDeviceProp p{};
++        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
++                   gfx_arch_is(p.gcnArchName, "gfx1030")) ? 2 : 1;
++        (void) cudaGetLastError();
++    }
++    return ok[dev] == 2;
++}
++#endif
++
+ // ---------------------------------------------------------------- dequant (dequantize.cuh)
+ template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
+ template<> __device__ __forceinline__ float cvt<float>(float v) { return v; }
+@@ -7429,6 +7628,27 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+         }
+         return;
+     }
++#endif
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++    // STRATA_Q8_RDNA2=1 (off by default): Q8_0/Q8_0 2048x512 on gfx1030 Wave32, bitwise the mode-0 path (see q8_rdna2_*)
++    if (!nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 8 && L.d_type == 8 &&
++        L.n_embd == 2048 && L.n_ff == 512 && L.gu_row == 64 * sizeof(block_q8_0) && L.d_row == 16 * sizeof(block_q8_0) &&
++        em0 == 0 && g_exp_mode < 0 && g_exp_phase != 3 && !v1 && !g_old_kernels && !g_no_sub16_gu && q8_rdna2_on()) {
++        static std::atomic<bool> announced{false};
++        if (!announced.exchange(true))
++            std::fprintf(stderr, "strata: STRATA_Q8_RDNA2=1 dispatch: q8_0/q8_0 2048x512 gfx1030 wave32 experts "
++                                 "(q8_rdna2_gu_hq_kernel + q8_rdna2_down_kernel)\n");
++        strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
++        if (g_exp_phase != 2) {
++            q8_rdna2_gu_hq_kernel<<<dim3(16u, (unsigned) gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
++            check("native_expert_grouped/q8_rdna2_gu_hq");
++        }
++        if (g_exp_phase != 1) {
++            q8_rdna2_down_kernel<<<dim3(128u, (unsigned) gy), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
++            check("native_expert_grouped/q8_rdna2_down");
++        }
++        return;
++    }
+ #endif
+     const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
+                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
+@@ -7440,6 +7660,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
+                            L.gu_type == 40) &&
+                           L.n_ff % 32 == 0;
+     if (fused_gu && g_exp_phase != 2) {
++        if (L.gu_type == 8 && L.d_type == 8 && L.n_embd == 2048 && L.n_ff == 512) {
++            static const bool logged = [] {
++                std::fprintf(stderr, "strata: Q8 fused gate/up mode 8 dispatch (2048x512)\n");
++                return true;
++            }();
++            (void) logged;
++        }
+         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
+         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+         switch (L.gu_type) {
+diff --git a/engine/src/kernels/native_expert_parity.cpp b/engine/src/kernels/native_expert_parity.cpp
+index 3143dd9..bfbd458 100644
+--- a/engine/src/kernels/native_expert_parity.cpp
++++ b/engine/src/kernels/native_expert_parity.cpp
+@@ -520,7 +520,9 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed);
+ // Direct GPU-vs-GPU parity for STRATA_Q6K_RDNA2 (1 and 2) vs mode-0 baseline on q4_lite (2048x512, Q6_K/Q6_K):
+ // exercises group sizes 0..8 (empty, 1..6, chunk boundaries 7 & 8), grid_groups < cap_groups, non-contiguous ent_tok
+ // and permuted ent_dst, checking exact 36-byte hq memcmp and down finiteness / max abs diff <= 1e-5.
+-int check_q6k_rdna2_ab(const cpu::NativeFmt& f, cudaStream_t s) {
++// Q8_0: compare the opt-in environment path against forced mode 0 with both PCIe and full VRAM grids.
++int check_rdna2_ab(const cpu::NativeFmt& f, cudaStream_t s) {
++    const bool q8 = f.gu_type == 8;
+     int failures = 0;
+     constexpr int NG = 9;
+     const int sizes[NG] = {0, 1, 2, 3, 4, 5, 6, 7, 8};   // sum = 36
+@@ -580,9 +582,10 @@ int check_q6k_rdna2_ab(const cpu::NativeFmt& f, cudaStream_t s) {
+         y_out.resize((size_t) NE * (size_t) H);
+         cudaMemsetAsync(dscr, 0xA5, scr_bytes, s);
+         cudaMemsetAsync(dout, 0xFF, y_out.size() * 4, s);
+-        strata::kernels::native_expert_set_mode(0, 0);
+-        strata::kernels::native_expert_set_q6k_rdna2(r2_mode);
+-        strata::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, NG, NE, dxq, dscr, dout, s, /*grid_groups=*/3);
++        strata::kernels::native_expert_set_mode(q8 && r2_mode ? -1 : 0, 0);
++        if (!q8) strata::kernels::native_expert_set_q6k_rdna2(r2_mode);
++        strata::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, NG, NE, dxq, dscr, dout, s,
++                                               q8 && r2_mode == 2 ? NG : 3);
+         cudaStreamSynchronize(s);
+         cudaMemcpy(hq_out.data(), (const uint8_t*) dscr + hq_off, hq_bytes, cudaMemcpyDeviceToHost);
+         cudaMemcpy(y_out.data(), dout, y_out.size() * 4, cudaMemcpyDeviceToHost);
+@@ -603,8 +606,8 @@ int check_q6k_rdna2_ab(const cpu::NativeFmt& f, cudaStream_t s) {
+             if (d > max_abs) max_abs = d;
+         }
+         const bool ok = hq_eq && all_fin && max_abs <= 1e-5f;
+-        std::printf("          q6k_rdna2=%d vs mode0 (sizes 0..8, grid=3/9, perm dst): hq %s, down %s (max_abs %.3e) -> %s\n",
+-                    m, hq_eq ? "bitwise equal" : "MISMATCH", y_eq ? "bitwise equal" : "diff", (double) max_abs,
++        std::printf("          %s=%d vs mode0 (sizes 0..8, grid=%d/9, perm dst): hq %s, down %s (max_abs %.3e) -> %s\n",
++                    q8 ? "q8_env_test" : "q6k_rdna2", m, q8 && m == 2 ? NG : 3, hq_eq ? "bitwise equal" : "MISMATCH", y_eq ? "bitwise equal" : "diff", (double) max_abs,
+                     ok ? "ok" : "FAIL");
+         if (!ok) ++failures;
+     }
+@@ -1084,8 +1087,8 @@ int main(int argc, char** argv) {
+             }
+             const std::vector<uint8_t> blob = synthetic_blob(f, i);
+             failures += check_blob(f, blob, i, had ? "hadamard" : "synthetic", s);
+-            if (!had && f.gu_type == 14 && f.d_type == 14 && H == 2048 && FF == 512)
+-                failures += check_q6k_rdna2_ab(f, s);
++            if (!had && f.gu_type == f.d_type && (f.gu_type == 14 || f.gu_type == 8) && H == 2048 && FF == 512)
++                failures += check_rdna2_ab(f, s);
+             if (bench) bench_decode(f, blob, arg, s);
+         }
+     } else {
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index d744868..52705af 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -129,6 +129,7 @@
+ #endif
+ #include "strata/core/native_dense.hpp"
+ #include "strata/program/adapt_decay.hpp"
++#include "strata/program/reject_usage.hpp"
+ #include "strata/program/batch_read.hpp"
+ #include "strata/program/logits_selection.hpp"
+ #include "strata/program/conv_cache.hpp"
+@@ -1692,6 +1693,8 @@ struct Drive {
+     strata::core::FileExpertSource* l3_src = nullptr;
+     const strata::core::ArenaExpertSource* l3_arena = nullptr;
+     int l3_top = 4;
++    /// STRATA_REJECT_WEIGHT: one serial verify window's routed ids, armed by the serve loop around ver.run only
++    strata::program::RejectLog rej;
+ };
+ 
+ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd, int64_t k,
+@@ -1732,6 +1735,8 @@ void drive_pool_multi_impl(void* user, const float* x_f, const int32_t* ids, int
+     strata::core::expert_pool_dispatch_multi(t->d, x_f, ids, n_tok, k, out, arithmetic);
+     t->cpu_ms += std::chrono::duration<double, std::milli>(Clock::now() - a).count();
+     ++t->calls;
++    // STRATA_REJECT_WEIGHT: the ids the pool just counted in full (same thread as its += 1; read after ver.run returns)
++    if (t->rej.armed && !t->d.failed && !t->d.usage.empty()) t->rej.add(layer, ids, n_tok, k);
+     // STRATA_L3_PF: while the GPU runs the next layer's attention, the workers read the experts its router is likely to
+     // pick from the RAM copy into their caches (a prediction moves no data the plan depends on)
+     if (!t->l3_routers.empty() && !t->d.failed && t->d.host_res != nullptr && layer + 1 < (int64_t) t->l3_routers.size()) {
+@@ -23695,6 +23700,9 @@ int main(int argc, char** argv) {
+ #ifdef STRATA_WITH_LOOP
+             if (!pl_ran && !cancelled) loop_hook_verifier(ver, req_loop, think_before(p));
+ #endif
++            // STRATA_REJECT_WEIGHT (opt-in; serial DFlash2 windows, never merged): rejected rows' usage discounted after acceptance
++            static const float rej_w = strata::program::reject_weight_parse(std::getenv("STRATA_REJECT_WEIGHT"));
++            int64_t rej_n = 0, rej_windows = 0, rej_skip = 0;
+             while (!pl_ran && !cancelled && produced_n < cap_now()) {
+                 int T = 1;
+                 policy.set_context(p);
+@@ -24034,7 +24042,11 @@ int main(int argc, char** argv) {
+                     if (!ver.set_ko_row_shifts(ko_rows.data(), T, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                 }
+                 exit_if_gpu_fatal("");   // (the test hook counts windows here)
+-                if (!ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
++                const bool rej_on = rej_w < 1.0f && req_df2 && !merged && !drive.d.usage.empty();
++                if (rej_on) drive.rej.arm();
++                const bool ran = ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
++                drive.rej.armed = false;
++                if (!ran || drive.d.failed) {
+                     exit_if_gpu_fatal(drive.d.failed && drive.d.fail ? drive.d.fail : err);
+                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                     return 1;
+@@ -24106,6 +24118,10 @@ int main(int argc, char** argv) {
+                     ++t2_rej[a];
+                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
+                 }
++                if (rej_on && !drive.rej.calls.empty()) {   // `a` is final: rows a+1..T-1 are rejected; before snapshot_usage below
++                    rej_n += strata::program::reject_discount(drive.d.usage, drive.d.n_expert, drive.rej, T, a + 1, rej_w, &rej_skip);
++                    ++rej_windows;
++                }
+                 const Clock::time_point tw1 = Clock::now();
+                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
+                 bool adapt_ok = true;
+@@ -24289,6 +24305,10 @@ int main(int argc, char** argv) {
+                 x = outv[(size_t) a];
+                 p += a + 1;
+             }
++            if (rej_w < 1.0f && !drive.d.usage.empty())
++                std::fprintf(stderr, "strata serve: STRATA_REJECT_WEIGHT=%.3g: %lld rejected routed entries discounted in %lld "
++                                     "windows (%lld calls skipped, df2 %d)\n", (double) rej_w, (long long) rej_n,
++                             (long long) rej_windows, (long long) rej_skip, req_df2 ? 1 : 0);
+             if (ko_on) {   // the next request starts without the filter's shifts
+                 ver.clear_ko_row_shifts();
+ #if defined(STRATA_HAVE_DFLASH2)
+diff --git a/engine/src/program/reject_usage_test.cpp b/engine/src/program/reject_usage_test.cpp
+new file mode 100644
+index 0000000..b61d819
+--- /dev/null
++++ b/engine/src/program/reject_usage_test.cpp
+@@ -0,0 +1,53 @@
++// reject_usage.hpp: STRATA_REJECT_WEIGHT's parse and discount (CPU only, no engine dependencies)
++#include "strata/program/reject_usage.hpp"
++
++#include <cstdio>
++
++using namespace strata::program;
++
++static int fails = 0;
++#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++fails; } } while (0)
++
++int main() {
++    CHECK(reject_weight_parse(nullptr) == 1.0f);
++    CHECK(reject_weight_parse("") == 1.0f);
++    CHECK(reject_weight_parse("1") == 1.0f);
++    CHECK(reject_weight_parse("abc") == 1.0f);
++    CHECK(reject_weight_parse("nan") == 1.0f);
++    CHECK(reject_weight_parse("-0.5") == 1.0f);
++    CHECK(reject_weight_parse("0.25") == 0.25f);
++    CHECK(reject_weight_parse("0") == 0.0f);
++
++    // 2 layers x 4 experts, a window of T=3 rows, k=2; row 0 accepted, rows 1..2 rejected (a = 0)
++    const int64_t NE = 4, T = 3, K = 2;
++    std::vector<float> usage(8, 0.0f);
++    const int32_t l0[T * K] = {0, 1, 1, 2, 2, 3};
++    const int32_t l1[T * K] = {3, 0, 0, -1, 9, 1};   // invalid ids are skipped, as by the pool
++    RejectLog log;
++    log.add(0, l0, T, K);   // not armed: ignored
++    CHECK(log.calls.empty());
++    log.arm();
++    for (int i = 0; i < T * K; ++i) usage[(size_t) l0[i]] += 1.0f;   // the pool's full count
++    for (int i = 0; i < T * K; ++i) if (l1[i] >= 0 && l1[i] < NE) usage[(size_t) (NE + l1[i])] += 1.0f;
++    log.add(0, l0, T, K);
++    log.add(1, l1, T, K);
++    log.add(5, l0, T, K);   // a layer outside the table: skipped
++    const int32_t short_ids[K] = {0, 0};
++    log.add(0, short_ids, 1, K);   // another row count: skipped
++    int64_t skipped = 0;
++    const int64_t n = reject_discount(usage, NE, log, T, 1, 0.25f, &skipped);
++    CHECK(n == 4 + 2);
++    CHECK(skipped == 2);
++    // layer 0: e0 1, e1 2 -> 1 + 0.25, e2 2 -> 0.5, e3 1 -> 0.25
++    CHECK(usage[0] == 1.0f && usage[1] == 1.25f && usage[2] == 0.5f && usage[3] == 0.25f);
++    // layer 1: e3 1, e0 2 -> 1.25 (row 1's 0), e1 1 -> 0.25 (row 2)
++    CHECK(usage[4] == 1.25f && usage[5] == 0.25f && usage[7] == 1.0f);
++    // all accepted, or weight 1: nothing
++    CHECK(reject_discount(usage, NE, log, T, T, 0.25f) == 0);
++    CHECK(reject_discount(usage, NE, log, T, 1, 1.0f) == 0);
++    // weight 0 never goes below zero
++    std::vector<float> z(8, 0.1f);
++    CHECK(reject_discount(z, NE, log, T, 1, 0.0f) == 6 && z[2] == 0.0f);
++    if (fails == 0) std::printf("reject_usage_test: ok\n");
++    return fails == 0 ? 0 : 1;
++}

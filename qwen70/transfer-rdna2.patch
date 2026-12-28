@@ -1,0 +1,470 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index 5a0c419..58230b7 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -843,6 +843,11 @@ if(STRATA_NATIVE_EXPERTS)
+   endif()
+   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+     if(TARGET ggml-cpu)   # (both read ggml's headers and run ggml-cpu as the reference)
++    if(STRATA_ENABLE_HIP)
++      add_executable(q8_fetch_check src/kernels/q8_fetch_check.cpp)
++      target_include_directories(q8_fetch_check PRIVATE ${_strata_gpu_include_directories})
++      target_link_libraries(q8_fetch_check PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
++    endif()
+     add_executable(native_expert_parity src/kernels/native_expert_parity.cpp)
+     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
+     # strata_engine: the --load-check mode runs the engine's start-up checks (NativeDense, check_experts_gguf)
+diff --git a/engine/include/strata/core/verify.hpp b/engine/include/strata/core/verify.hpp
+index 12e541d..6e5101f 100644
+--- a/engine/include/strata/core/verify.hpp
++++ b/engine/include/strata/core/verify.hpp
+@@ -744,6 +744,7 @@ private:
+     cudaStream_t cs_ = nullptr;
+     cudaStream_t sh_cs_ = nullptr;
+     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
++    cudaEvent_t ev_q8f_fork_ = nullptr, ev_q8f_join_ = nullptr;   ///< STRATA_Q8_FETCH_OVERLAP (HIP gfx1030): created only when on
+     // STRATA_DF_BRANCH: a layer's mixer work that reads only the layer's input, captured as parallel graph branches
+     // on these side streams (record_window); the same kernels on the same inputs, only their order is freer
+     bool df_branch_ = false;
+diff --git a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+index 1c6c7bf..b4b24d9 100644
+--- a/engine/src/core/expert_source.cpp
++++ b/engine/src/core/expert_source.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
+ #include <cassert>
+ #include <cerrno>
+ #include <chrono>
+@@ -5495,6 +5496,71 @@ int tail_skip_rank() {
+ }
+ void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
+ 
++namespace {
++// STRATA_Q8_CARRY (opt-in, off by default): the PCIe count per layer for native Q8_0 experts, as error diffusion.
++// The share floor(nmiss * pcie_num / 256) rounds a layer's 1-5 misses down (0.55 of 1 miss is 0), so the GPU idles
++// on a singleton and the CPU stalls on it.  Here the fraction a layer does not send is carried to the next layer.
++//   1 (carry):   ratio r = pcie_num/256 (or STRATA_Q8_CARRY_RATIO, never above it); acc starts at 0.
++//   2 (balance): r = min(pcie_num/256, STRATA_Q8_CARRY_RATIO or 0.475); acc starts at 0.5 (round to nearest), and a
++//                layer takes at most ceil(EMA of its wanted count) so the GPU gets an even trickle, not bursts;
++//                the debt over the cap is dropped (balance before bandwidth).
++// Per layer m <= min(nmiss, ceil(nmiss * r)) because the carry stays below 1, and the caller's staging_cap/64 caps
++// and pinned check still apply.  It only changes which misses the GPU computes instead of the CPU: every expert is
++// still computed, with the same weights.  pcie_num 0 gives m 0 and leaves the carry alone.  No threads, no heap.
++struct Q8Carry {
++    const void* key = nullptr;
++    double acc = 0.0, ema = -1.0;
++};
++int q8_carry_mode() {
++    static const int m = [] { const char* v = std::getenv("STRATA_Q8_CARRY"); return v == nullptr ? 0 : std::clamp(std::atoi(v), 0, 2); }();
++    return m;
++}
++double q8_carry_ratio_env() {   // < 0: not set
++    static const double r = [] {
++        const char* v = std::getenv("STRATA_Q8_CARRY_RATIO");
++        if (!v || !*v) return -1.0;
++        char* end = nullptr;
++        const double ratio = std::strtod(v, &end);
++        return *end || !std::isfinite(ratio) || ratio < 0.0 || ratio > 1.0 ? -1.0 : ratio;
++    }();
++    return r;
++}
++Q8Carry& q8_carry_state(const void* key, int mode) {
++    thread_local Q8Carry slots[4];
++    thread_local int next = 0;
++    for (Q8Carry& s : slots)
++        if (s.key == key) return s;
++    Q8Carry& s = slots[next];
++    next = (next + 1) & 3;
++    s.key = key;
++    s.acc = mode == 2 ? 0.5 : 0.0;
++    s.ema = -1.0;
++    return s;
++}
++// The count for this layer; `fetched` is reported back through q8_carry_settle.
++int q8_carry_pick(Q8Carry& s, int mode, int nmiss, int pcie_num) {
++    if (pcie_num <= 0 || nmiss <= 0) return 0;   // tie-off: fraction 0 sends nothing and keeps the carry
++    const double cap_r = (double) pcie_num / 256.0;
++    const double env = q8_carry_ratio_env();
++    const double r = mode == 2 ? std::min(cap_r, env >= 0.0 ? env : 0.475) : (env >= 0.0 ? std::min(cap_r, env) : cap_r);
++    const double want = (double) nmiss * r;
++    int m = (int) std::floor(want + s.acc);
++    m = std::clamp(m, 0, std::min(nmiss, (int) std::ceil(want)));
++    if (mode == 2) {
++        s.ema = s.ema < 0.0 ? want : s.ema + (want - s.ema) / 16.0;
++        m = std::min(m, std::max(1, (int) std::ceil(s.ema)));
++    }
++    return m;
++}
++void q8_carry_settle(Q8Carry& s, int mode, int nmiss, int pcie_num, int fetched) {
++    if (pcie_num <= 0 || nmiss <= 0) return;
++    const double cap_r = (double) pcie_num / 256.0;
++    const double env = q8_carry_ratio_env();
++    const double r = mode == 2 ? std::min(cap_r, env >= 0.0 ? env : 0.475) : (env >= 0.0 ? std::min(cap_r, env) : cap_r);
++    s.acc = std::clamp(s.acc + (double) nmiss * r - (double) fetched, mode == 2 ? -0.5 : -1.0, 0.999);
++}
++}  // namespace
++
+ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
+                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
+     using namespace strata::kernels::cpu;
+@@ -5619,7 +5685,20 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+         // decode step; with >= 2 misses give it at least one (the last in routing order).  It only flies if its blob is
+         // pinned (the fetch below checks), else it stays a CPU miss exactly as before.  Read once.
+         static const bool pcie_min1 = [] { const char* v = std::getenv("STRATA_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
+-        if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
++        // STRATA_Q8_CARRY: only for pinned single-GPU native Q8_0 experts in --pcie-mode 2, no peer, helper or balance
++        const int q8_mode = q8_carry_mode();
++        Q8Carry* q8 = nullptr;
++        if (q8_mode != 0 && pcie_ok && d.pcie_num > 0 && !d.pcie_model.on && d.peer == nullptr && d.remote_count == 0 &&
++            d.plan->pcie_mode == 2 && native && d.layers >= 0 && (size_t) d.layers < lay.fmt.size() &&
++            lay.fmt[(size_t) d.layers].gu_type == 8 && lay.fmt[(size_t) d.layers].d_type == 8) {   // 8: GGML_TYPE_Q8_0
++            static std::atomic<bool> q8_logged{false};
++            if (!q8_logged.exchange(true))
++                std::fprintf(stderr, "strata: STRATA_Q8_CARRY=%d active (%s, pcie frac %.3f%s)\n", q8_mode,
++                             q8_mode == 2 ? "balance: held ratio, even GPU share" : "carry: error-diffused share",
++                             d.pcie_num / 256.0, q8_carry_ratio_env() >= 0.0 ? ", ratio from STRATA_Q8_CARRY_RATIO" : "");
++            q8 = &q8_carry_state(&d, q8_mode);
++            m = q8_carry_pick(*q8, q8_mode, nmiss, d.pcie_num);
++        } else if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
+         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
+         GpuPlanSink& P = *d.plan;
+         const uint8_t* dma_src[64];
+@@ -5706,6 +5785,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
+                 }
+             ++d.pcie_experts;
+         }
++        if (q8 != nullptr) q8_carry_settle(*q8, q8_mode, nmiss, d.pcie_num, fetches);   // debit what really flew
+         if (d.fetch_admit > 0 && P.dst2 != nullptr)
+             for (int q = 0; q < fetches; ++q) P.dst2[q] = 0;   // staging
+         if (fetch_on && fetches > 0 && (size_t) d.layers < d.fetch_avail.size()) d.fetch_avail[(size_t) d.layers] = 1;
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 253fb83..b442f13 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -529,6 +529,14 @@ bool device_is_sm75() {
+ #endif
+ }
+ 
++// STRATA_Q8_FETCH_OVERLAP=1 (opt-in, HIP gfx1030 only): the pcie_mode 2 staging kernel (fetch_blobs) of a host-planned,
++// single-group, serial window runs on the shared-expert stream right after the plan copy (flag A), beside the resident
++// grouped() launch, joined back before rebase_ptrs.  Unset / 0: the fetch stays after flag B on cs, as before.
++bool q8_fetch_overlap_env() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_Q8_FETCH_OVERLAP"); return v != nullptr && std::atoi(v) == 1; }();
++    return on;
++}
++
+ bool fuse_wait_on() {
+ #if defined(STRATA_USE_HIP)
+     static const int env = [] {
+@@ -888,6 +896,8 @@ Verifier::~Verifier() {
+     if (prof_pin_) cudaFreeHost(prof_pin_);
+     if (ev_fork_) cudaEventDestroy(ev_fork_);
+     if (ev_join_) cudaEventDestroy(ev_join_);
++    if (ev_q8f_fork_) cudaEventDestroy(ev_q8f_fork_);
++    if (ev_q8f_join_) cudaEventDestroy(ev_q8f_join_);
+     for (cudaStream_t s : df_side_)
+         if (s) cudaStreamDestroy(s);
+     if (df_fork_) cudaEventDestroy(df_fork_);
+@@ -1599,6 +1609,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         err = "verify: event create failed";
+         return false;
+     }
++#if defined(STRATA_USE_HIP)
++    if (q8_fetch_overlap_env() && verify_is_gfx1030() &&   // STRATA_Q8_FETCH_OVERLAP: its own fork/join pair
++        (cudaEventCreateWithFlags(&ev_q8f_fork_, cudaEventDisableTiming) != cudaSuccess ||
++         cudaEventCreateWithFlags(&ev_q8f_join_, cudaEventDisableTiming) != cudaSuccess)) {
++        if (ev_q8f_fork_) cudaEventDestroy(ev_q8f_fork_);
++        if (ev_q8f_join_) cudaEventDestroy(ev_q8f_join_);
++        ev_q8f_fork_ = ev_q8f_join_ = nullptr;   // the overlap stays off; the default path needs neither
++        (void) cudaGetLastError();
++    }
++#endif
+     {   // STRATA_DF_BRANCH=1 (opt-in): the mixer's side branches.  Off by default: on Linux (open modules, GSP) a
+         // stage's window with the branches stopped inside its graph when an NVML query (nvidia-smi) came between
+         // requests (2x RTX 3090 and 2x RTX 2080 Ti, #905); never seen on Windows.  0 / unset: one stream, as before
+@@ -3541,6 +3561,38 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 copy_i32_from_mapped(pl, m_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, cs);
+                 }
+             }
++            // STRATA_Q8_FETCH_OVERLAP: publish_plan raises flag A after the whole plan (ptr2, counts[2], dst2) is written,
++            // and in pcie_mode 2 fetch_dma queues no copy (n = 0), so flag B carries no data the fetch reads: the blobs are
++            // host-mapped aliases and an ADAPT_FETCH victim slot is never routed this layer.  Staging and the victim slot are
++            // only read by this layer's PCIe grouped() (after the join) and earlier work on cs (before the fork).
++            bool q8f_overlap = false;
++#if defined(STRATA_USE_HIP)
++            q8f_overlap = q8_fetch_overlap_env() && sink_.pcie_mode == 2 && G == 1 && !device_plan_ && !batch_rec_ &&
++                          N == 2048 && K == 8 && NE == 256 && lay.native && lay.fmt[(size_t)l].gu_type == 8 &&
++                          lay.fmt[(size_t)l].d_type == 8 && peer_ == nullptr && !sh_stream_on() &&
++                          !split_ && remote_opt_ == nullptr && m_bal_ == nullptr && !prof_on_ && ext_stream_ == nullptr &&
++                          next_ == nullptr && lb_ == 0 && sh_cs_ != nullptr && sh_cs_ != cs && ev_q8f_fork_ != nullptr &&
++                          ev_q8f_join_ != nullptr && verify_is_gfx1030();
++            if (q8_fetch_overlap_env()) {
++                if (l == 0 && grp == 0)
++                    std::fprintf(stderr, "strata verify: STRATA_Q8_FETCH_OVERLAP=%s T=%d\n", q8f_overlap ? "on" : "off", T);
++                strata::dispatch::notef("experts layer: q8 fetch overlap=%ld (pcie_mode 2 fetch on sh_cs_ after flagA, joined before rebase)", (long) q8f_overlap);
++            }
++            if (q8f_overlap) {
++                // Borrow the otherwise idle shared-expert stream. Reject a graph missing any dependency.
++                const int64_t per = kStagingBlobs;
++                uint8_t* stage = staging_;
++                const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);
++                if (cudaEventRecord(ev_q8f_fork_, cs) != cudaSuccess ||
++                    cudaStreamWaitEvent(sh_cs_, ev_q8f_fork_, 0) != cudaSuccess) {
++                    err = "verify: Q8 expert fetch fork failed"; return false;
++                }
++                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, sh_cs_, p_dst2);
++                if (cudaEventRecord(ev_q8f_join_, sh_cs_) != cudaSuccess) {
++                    err = "verify: Q8 expert fetch completion event failed"; return false;
++                }
++            }
++#endif
+             stamp(l, 19, grp);
+             grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
+             stamp(l, 20, grp);
+@@ -3552,11 +3604,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                 wait_flag_ge_stamped(m_flagB_, ring, m_bal_ + ((l - lb_) * 2 + grp) * 4 + 1, nullptr, cs);
+ #endif
+             else wait_flag_ge(m_flagB_, ring, cs);                 // the PCIe share is in staging (DMA) or mapped
++            // STRATA_VERIFY_PROFILE only: the flag-B wait ends here; 20..15 = the wait, 15..21 = fetch_blobs+rebase.
++            // Spare slot 15, stamped straight (no #649 breadcrumb); no launch without the profiler.
++            if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + 15), cs);
+             if (sink_.pcie_mode == 2) {                            // stage it with a copy kernel, then point at staging
+                 const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
+                 uint8_t* stage = staging_ + (size_t) (grp * per) * lay.max_blob;
+                 const unsigned long long* p_dst2 = (const unsigned long long*) (pl + dst2_off_);   // STRATA_ADAPT_FETCH
+-                fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
++                if (q8f_overlap) {
++                    if (cudaStreamWaitEvent(cs, ev_q8f_join_, 0) != cudaSuccess) {
++                        err = "verify: Q8 expert fetch join failed"; return false;
++                    }
++                } else fetch_blobs(p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs, p_dst2);
+                 rebase_ptrs((unsigned long long*) p_ptr2, p_counts + 2, stage, (int64_t) lay.blob_bytes(l), cs, p_dst2);
+             }
+             stamp(l, 21, grp);
+@@ -3922,14 +3981,23 @@ std::string Verifier::profile_by_t_report() {
+         for (int k = 0; k < 2; ++k) {
+             out += k == 0 ? " GDN[" : " | QSA[";
+             for (int i = 0; i < kProfPer; ++i) {
+-                if (prof_t_sum_[T][k][i] <= 0) continue;
++                if (i == 15 || prof_t_sum_[T][k][i] <= 0) continue;   // 15 is inside waitB: shown apart, not summed
+                 total += prof_t_sum_[T][k][i];
+                 std::snprintf(b, sizeof b, " %s %.3f", names[i], prof_t_sum_[T][k][i] / 1e6 / (double) prof_t_win_[T]);
+                 out += b;
+             }
+             out += " ]";
+         }
+-        std::snprintf(b, sizeof b, " | total %.2f ms\n", total / 1e6 / (double) prof_t_win_[T]);
++        std::snprintf(b, sizeof b, " | total %.2f ms", total / 1e6 / (double) prof_t_win_[T]);
++        out += b;
++        for (int k = 0; k < 2; ++k) {   // the waitB split, outside the total (its parts are already in waitB)
++            const double w = prof_t_sum_[T][k][21], f = std::min(prof_t_sum_[T][k][15], w);
++            if (f <= 0) continue;
++            std::snprintf(b, sizeof b, " | waitB-split %s flagB %.3f stageB %.3f", k == 0 ? "GDN" : "QSA",
++                          f / 1e6 / (double) prof_t_win_[T], (w - f) / 1e6 / (double) prof_t_win_[T]);
++            out += b;
++        }
++        std::snprintf(b, sizeof b, "\n");
+         out += b;
+     }
+     std::memset(prof_t_sum_, 0, sizeof prof_t_sum_);
+@@ -3979,7 +4047,7 @@ std::string Verifier::profile_report() {
+     for (int k = 0; k < 2; ++k) {
+         out += k == 0 ? " GDN layers:" : " | QSA layers:";
+         for (int i = 0; i < kProfPer; ++i) {
+-            if (prof_sum_[k][i] <= 0) continue;
++            if (i == 15 || prof_sum_[k][i] <= 0) continue;   // 15 is inside waitB: shown apart, not summed
+             total += prof_sum_[k][i];
+             std::snprintf(b, sizeof b, " %s %.2f", names[i], prof_sum_[k][i] / 1e6 / (double) prof_windows_);
+             out += b;
+@@ -3987,6 +4055,13 @@ std::string Verifier::profile_report() {
+     }
+     std::snprintf(b, sizeof b, " | total %.2f ms/window over %lld windows", total / 1e6 / (double) prof_windows_, (long long) prof_windows_);
+     out += b;
++    for (int k = 0; k < 2; ++k) {   // the waitB split, after the total and outside it (its parts are already in waitB)
++        const double w = prof_sum_[k][21], f = std::min(prof_sum_[k][15], w);
++        if (f <= 0) continue;
++        std::snprintf(b, sizeof b, " | waitB-split %s flagB %.2f stageB %.2f", k == 0 ? "GDN" : "QSA",
++                      f / 1e6 / (double) prof_windows_, (w - f) / 1e6 / (double) prof_windows_);
++        out += b;
++    }
+     for (auto& r : prof_sum_) for (double& d : r) d = 0;
+     prof_windows_ = 0;
+     return out;
+@@ -4480,12 +4555,19 @@ void Verifier::accumulate_profile_inner(const unsigned long long* stamps) {
+     for (int64_t l = lb_; l < le_; ++l) {
+         const int kind = is_qsa_layer(g, l) ? 1 : 0;
+         unsigned long long prev = at(l, 0);
++        unsigned long long wb_from = 0, wb_to = 0;   // the interval column 21 (waitB) took, if it took one
+         for (int i = 1; i <= 24; ++i) {
++            if (i == 15) continue;   // slot 15 = the flag-B split point (below), not a chain stage
+             const unsigned long long x = at(l, i);
+             if (x == 0 || x < prev) continue;
++            if (i == 21) { wb_from = prev; wb_to = x; }
+             prof_sum_[kind][i] += (double) (x - prev);
+             prev = x;
+         }
++        {   // column 15 = the part of this waitB interval spent on the flag-B spin (a stale or absent 15 is outside it)
++            const unsigned long long s = at(l, 15);
++            if (wb_to != 0 && s != 0 && s >= wb_from && s <= wb_to) prof_sum_[kind][15] += (double) (s - wb_from);
++        }
+         {   // the FFN-side read split like hc-read0: norm 30, down 31, up 32; what is left of 17 is the router, plan, doorbell
+             const double n1 = gap(at(l, 30), at(l, 16)), d1 = gap(at(l, 31), at(l, 30)), u1 = gap(at(l, 32), at(l, 31));
+             if (n1 > 0 && d1 > 0 && u1 > 0) {
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 7041e63..aef3333 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -647,6 +647,31 @@ __global__ void fetch_blobs_kernel(const unsigned long long* __restrict__ src, c
+     }
+ }
+ 
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++// One 2048x512 Q8_0 expert = 3 matrices of 64*512 blocks of 34 bytes.
++// Give each CTA the same stripe in successive blobs. No division in the
++// copy loop; a small grid leaves other CUs available to run resident work.
++constexpr int q8_expert_bytes = 3 * 64 * 512 * 34;
++__global__ void fetch_q8_stripes(const unsigned long long* __restrict__ src, const int32_t* __restrict__ n,
++                                 uint4* __restrict__ dst, const unsigned long long* __restrict__ dst2) {
++    constexpr int words = q8_expert_bytes / sizeof(uint4);
++    const int start = blockIdx.x * blockDim.x + threadIdx.x;
++    const int stride = gridDim.x * blockDim.x;
++    const int count = *n;
++    for (int k = 0; k < count; ++k) {
++        const uint4* input = (const uint4*) src[k];
++        uint4* output = dst2 && dst2[k] ? (uint4*) dst2[k] : dst + k * words;
++        // Several independent PCIe reads per wave before the first store.
++        int i = start;
++        for (; i + 3 * stride < words; i += 4 * stride) {
++            const uint4 a = input[i], b = input[i + stride], c = input[i + 2 * stride], d = input[i + 3 * stride];
++            output[i] = a; output[i + stride] = b; output[i + 2 * stride] = c; output[i + 3 * stride] = d;
++        }
++        for (; i < words; i += stride) output[i] = input[i];
++    }
++}
++#endif
++
+ __global__ void res_patch_kernel(int32_t* __restrict__ table, const volatile int32_t* pairs, int n) {
+     for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) table[pairs[2 * k]] = pairs[2 * k + 1];
+ }
+@@ -747,6 +772,24 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst,
+                  const unsigned long long* dst2) {
+     if (cap <= 0) return;
+     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
++    if (blob_bytes == q8_expert_bytes) {
++        static const int blocks = [] {
++            const char* text = std::getenv("STRATA_Q8_FETCH_BLOCKS");
++            if (!text || !*text) return 0;
++            char* end = nullptr;
++            const long b = std::strtol(text, &end, 10);
++            if (*end || b < 8 || b > 512) return 0;
++            std::fprintf(stderr, "strata: Q8 stripe dispatch: %ld blocks\n", b);
++            return (int) b;
++        }();
++        if (blocks > 0) {
++            fetch_q8_stripes<<<blocks, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, dst2);
++            check("fetch_q8_stripes");
++            return;
++        }
++    }
++#endif
+     fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+     check("fetch_blobs");
+ }
+diff --git a/engine/src/kernels/q8_fetch_check.cpp b/engine/src/kernels/q8_fetch_check.cpp
+new file mode 100644
+index 0000000..361a36a
+--- /dev/null
++++ b/engine/src/kernels/q8_fetch_check.cpp
+@@ -0,0 +1,88 @@
++// GPU check and timing of the actual host->GPU expert copy, without loading a model.
++// Include both staging and adaptive cache destinations, with sentinel slots.
++#include "strata/kernels/verify_kernels.hpp"
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++using Ptr = unsigned long long;
++constexpr int bytes = 3 * 64 * 512 * 34;
++constexpr int cap = 16, rows = 2 * cap + 2;
++void ck(cudaError_t e) {
++    if (e != cudaSuccess) { std::fprintf(stderr, "HIP: %s\n", cudaGetErrorString(e)); std::exit(2); }
++}
++template<class T> T* alloc(size_t n) {
++    T* p = nullptr;
++    ck(cudaMalloc((void**) &p, n * sizeof(T)));
++    return p;
++}
++}
++
++int main() {
++    uint8_t *host = nullptr, *mapped = nullptr;
++    ck(cudaHostAlloc((void**) &host, cap * bytes, cudaHostAllocMapped | cudaHostAllocPortable));
++    ck(cudaHostGetDevicePointer((void**) &mapped, host, 0));
++    uint32_t x = 37;
++    for (int i = 0; i < cap * bytes; ++i) { x = x * 1664525u + 1013904223u; host[i] = x >> 24; }
++    uint8_t* dst = alloc<uint8_t>(rows * bytes);
++    Ptr *src = alloc<Ptr>(cap), *targets = alloc<Ptr>(cap);
++    int* count = alloc<int>(1);
++    Ptr input[cap], other[cap], got[cap];
++    for (int j = 0; j < cap; ++j) {
++        input[j] = (Ptr) (mapped + ((j * 5 + 3) % cap) * bytes);
++        other[j] = j % 2 ? (Ptr) (dst + (cap * 2 - j) * bytes) : 0;
++    }
++    std::vector<uint8_t> buf(rows * bytes);
++    std::memset(buf.data(), 0xa5, buf.size());
++    cudaEvent_t begin, end;
++    ck(cudaEventCreate(&begin)); ck(cudaEventCreate(&end));
++    for (int n : {0, 1, 2, 3, 4, 7, 8, 12, 16}) {
++        ck(cudaMemcpy(count, &n, sizeof(n), cudaMemcpyHostToDevice));
++        for (bool mixed : {false, true}) {
++            ck(cudaMemcpy(src, input, sizeof(input), cudaMemcpyHostToDevice));
++            ck(cudaMemcpy(targets, other, sizeof(other), cudaMemcpyHostToDevice));
++            ck(cudaMemset(dst, 0xa5, rows * bytes));
++            auto copy = [&] { strata::kernels::fetch_blobs(src, count, dst + bytes, bytes, cap, nullptr, mixed ? targets : nullptr); };
++            copy();
++            strata::kernels::rebase_ptrs(src, count, dst + bytes, bytes, nullptr, mixed ? targets : nullptr);
++            ck(cudaDeviceSynchronize());
++            ck(cudaMemcpy(got, src, sizeof(got), cudaMemcpyDeviceToHost));
++            ck(cudaMemcpy(buf.data(), dst, buf.size(), cudaMemcpyDeviceToHost));
++            std::array<int, rows> index{};
++            for (int j = 0; j < cap; ++j) {
++                const int pos = mixed && other[j] ? 2 * cap - j : 1 + j;
++                if (j < n) index[pos] = 1 + (j * 5 + 3) % cap;
++                if (got[j] != (j < n ? (Ptr) (dst + pos * bytes) : input[j])) return 3;
++            }
++            for (int j = 0; j < rows; ++j) {
++                const auto* b = buf.data() + j * bytes;
++                if (index[j] ? std::memcmp(b, host + (index[j] - 1) * bytes, bytes) != 0
++                             : !std::all_of(b, b + bytes, [](uint8_t v){return v == 0xa5;})) {
++                    std::fprintf(stderr,"bad slot %d, n=%d mixed=%d\n", j,n,mixed); return 4;
++                }
++            }
++            if (!mixed || n == 0) continue;
++            ck(cudaMemcpy(src, input, sizeof(input), cudaMemcpyHostToDevice));
++            std::array<double, 7> us;
++            for (int i=0; i<4; ++i) copy();
++            for (double& value : us) {
++                ck(cudaEventRecord(begin, nullptr));
++                for (int j=0; j<24; ++j) copy();
++                ck(cudaEventRecord(end, nullptr)); ck(cudaEventSynchronize(end));
++                float ms; ck(cudaEventElapsedTime(&ms, begin, end));
++                value = 1000.0 * ms / 24;
++            }
++            std::sort(us.begin(), us.end());
++            std::printf("count=%d median_us=%.2f GBps=%.2f\n", n, us[3], (double)bytes * n / (1000 * us[3]));
++        }
++    }
++    ck(cudaEventDestroy(begin)); ck(cudaEventDestroy(end));
++    ck(cudaFree(count)); ck(cudaFree(targets)); ck(cudaFree(src)); ck(cudaFree(dst)); ck(cudaFreeHost(host));
++    std::puts("18 copy, alias and guard tests passed");
++}

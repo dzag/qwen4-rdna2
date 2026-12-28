@@ -1,0 +1,5 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+# Preserve the literal one-space context lines in unified diffs.
+*.patch text eol=lf whitespace=-blank-at-eol
